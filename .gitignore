@@ -1,0 +1,32 @@
+# Virtual Environments
+ldos_env/
+my_ryu_env/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+
+# IDEs
+.vscode/
+.idea/
+
+# Dataset and Captured Traffic
+dataset/*.csv
+dataset/*.pcap
+*.csv
+*.pcap
+!docs/attacker.csv
+!docs/normal_traffic.csv
+
+# Models and Scalers
+models/*.keras
+models/*.joblib
+models/*.pkl
+*.pkl
+*.keras
+*.joblib
+*.h5
+
+# Logs
+*.log

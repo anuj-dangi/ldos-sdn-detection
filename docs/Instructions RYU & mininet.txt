@@ -1,0 +1,548 @@
+
+✅ **SETUP INSTRUCTIONS: RYU Controller + Mininet Custom Topology + Wireshark**-------------------------------------------
+
+---
+tep 1: Open Two Terminals**
+
+* **Terminal 1** → For RYU Controller
+* **Terminal 2** → For Mininet
+
+---
+
+### **🧹 Step 2: Clean Previous Mininet State**
+
+**In Mininet Terminal (Terminal 2):**
+
+```bash
+sudo mn -c
+```
+
+(Enter your password if prompted)
+
+---
+
+### **🐍 Step 3: Set Up and Run RYU Controller**
+
+**In RYU Controller Terminal (Terminal 1):**
+
+1. **Create virtual environment (if not created already):**
+
+   ```bash
+   python3 -m venv my_ryu_env
+   ```
+2. **Activate the virtual environment:**
+
+   ```bash
+   source my_ryu_env/bin/activate
+   ```
+3. **Run the RYU Controller:**
+
+   ```bash
+   ryu-manager ryu.app.simple_switch_13
+   ```
+
+---
+
+### **🌐 Step 4: Start Mininet with Custom Topology**
+
+**In Mininet Terminal (Terminal 2):**
+
+```bash
+sudo mn --custom Abilene.py --topo=mytopo --controller=remote,ip=127.0.0.1,port=6633 --switch=ovsk,protocols=OpenFlow13
+```
+
+---
+
+### **🧪 Step 5: Open Xterm for Hosts**
+
+**Still in Mininet CLI:**
+
+```bash
+xterm h1 Attacker VictimHost
+```
+
+(This opens 3 separate terminals for each host)
+
+---
+
+### **📡 Step 6: Launch Wireshark on VictimHost**
+
+**In the xterm terminal of `VictimHost`:**
+
+```bash
+iperf -s &
+wireshark &
+```
+✅ Step 7: Start Capturing Traffic in Wireshark
+
+In the VictimHost xterm (where Wireshark GUI launched):
+
+    Select the correct interface (e.g., h-eth0, s1-ethX, or similar).
+
+    Click "Start Capture".
+
+    ✅ Make sure the capture is running before you generate traffic.
+
+✅ Step 8: Generate Normal Traffic (h1 → VictimHost)
+
+In the xterm terminal of h1, run:
+
+iperf -c 10.0.0.2 -u -b 500K -t 20
+
+
+for TCP iperf3 -c 10.0.0.11 -t 20
+
+
+(install iperf in new terminal)
+
+✅ This generates normal traffic for dataset.
+✅ Step 9: Stop Wireshark and Save Normal Traffic
+
+    In Wireshark → Click Stop.
+
+    Go to File → Save As
+
+    Save the file as:
+    ✅ normal_traffic.pcap
+next  Go to File → Export packet Dissections and select As CSV
+
+✅ Step 10: Start New Wireshark Capture (for Attack)
+
+    Click Restart in Wireshark to begin fresh capture.
+
+    Or stop and start a new capture.
+
+    This is for attack traffic now.
+
+✅ Step 11: Generate Attack Traffic (Attacker → VictimHost)
+
+In the xterm of Attacker, run one of the following:
+
+python3 scapy.py
+(first you need to generate code for attack traffic and save with.py)
+✅ This is your attack traffic sample.
+✅ Step 12: Stop Wireshark and Save Attack Traffic
+
+    Click Stop in Wireshark.
+
+    Save file as:
+    ✅ attack_traffic.pcap
+    next  Go to File → Export packet Dissections and select As CSV
+
+
+✅ Step 14: Label and Merge Dataset
+
+Use Python or Excel to:
+
+import pandas as pd
+
+normal = pd.read_csv("normal.csv")
+attack = pd.read_csv("attack.csv")
+
+normal["Label"] = "Normal"
+attack["Label"] = "Attack"
+
+df = pd.concat([normal, attack])
+df.to_csv("final_dataset.csv", index=False)
+
+✅ Step 15: Clean Up Environment
+
+sudo mn -c
+
+Use Ctrl+C to stop RYU, xterm windows, and Wireshark.
+-------------------------------------------------------------
+
+ Feature Extraction (30+ Features)
+ Python script that:
+✅ Reads your final_dataset.csv
+✅ Groups by 1-second windows
+✅ Calculates all 36 features above
+✅ Saves ldos_30plus_features.csv for ML training
+ here’s the full Python script that will extract 36+ LDoS detection features from your final_dataset.csv.
+It combines time-based, flow-based, protocol-based, TCP flag-based, and burstiness features.
+
+
+Script: extract_30plus_ldos_features.py
+
+
+import pandas as pd
+import numpy as np
+import re
+
+# Parameters
+TIME_WINDOW = 1  # seconds
+
+# Load dataset
+df = pd.read_csv("final_dataset.csv")
+
+# Ensure Time column is float
+df['Time'] = df['Time'].astype(float)
+df['Length'] = df['Length'].astype(float)
+
+# Create time windows
+df['TimeWindow'] = (df['Time'] // TIME_WINDOW).astype(int)
+
+# Function to extract TCP flag counts from Info column
+def count_flag(info_series, flag):
+    return info_series.str.contains(flag, case=False, na=False).sum()
+
+# Function to compute features per window
+def compute_features(window_df):
+    packet_count = len(window_df)
+    byte_count = window_df['Length'].sum()
+
+    # Packet length stats
+    avg_len = window_df['Length'].mean() if packet_count > 0 else 0
+    max_len = window_df['Length'].max() if packet_count > 0 else 0
+    min_len = window_df['Length'].min() if packet_count > 0 else 0
+    std_len = window_df['Length'].std() if packet_count > 1 else 0
+    var_len = window_df['Length'].var(ddof=0) if packet_count > 1 else 0
+    small_pkts = (window_df['Length'] < 100).sum()
+    large_pkts = (window_df['Length'] > 1000).sum()
+    pa_ratio = (max_len / avg_len) if avg_len > 0 else 0
+
+    # Flow-based features
+    unique_src = window_df['Source'].nunique()
+    unique_dst = window_df['Destination'].nunique()
+    unique_flows = window_df[['Source', 'Destination']].drop_duplicates().shape[0]
+    unique_flows_proto = window_df[['Source', 'Destination', 'Protocol']].drop_duplicates().shape[0]
+
+    flow_durations = []
+    pkts_per_flow = []
+    bytes_per_flow = []
+    for _, group in window_df.groupby(['Source', 'Destination']):
+        dur = group['Time'].max() - group['Time'].min()
+        flow_durations.append(dur)
+        pkts_per_flow.append(len(group))
+        bytes_per_flow.append(group['Length'].sum())
+
+    avg_flow_dur = np.mean(flow_durations) if flow_durations else 0
+    max_flow_dur = np.max(flow_durations) if flow_durations else 0
+    min_flow_dur = np.min(flow_durations) if flow_durations else 0
+    avg_pkts_per_flow = np.mean(pkts_per_flow) if pkts_per_flow else 0
+    avg_bytes_per_flow = np.mean(bytes_per_flow) if bytes_per_flow else 0
+
+    # Protocol-based counts
+    tcp_count = (window_df['Protocol'].str.upper() == 'TCP').sum()
+    udp_count = (window_df['Protocol'].str.upper() == 'UDP').sum()
+    icmp_count = (window_df['Protocol'].str.upper() == 'ICMP').sum()
+    other_proto_count = packet_count - (tcp_count + udp_count + icmp_count)
+
+    tcp_pct = (tcp_count / packet_count) * 100 if packet_count > 0 else 0
+    udp_pct = (udp_count / packet_count) * 100 if packet_count > 0 else 0
+    icmp_pct = (icmp_count / packet_count) * 100 if packet_count > 0 else 0
+
+    # TCP flag counts
+    syn_count = count_flag(window_df['Info'], "SYN")
+    ack_count = count_flag(window_df['Info'], "ACK")
+    fin_count = count_flag(window_df['Info'], "FIN")
+    rst_count = count_flag(window_df['Info'], "RST")
+    psh_count = count_flag(window_df['Info'], "PSH")
+    urg_count = count_flag(window_df['Info'], "URG")
+
+    # Inter-arrival times
+    inter_arrival_times = window_df['Time'].diff().dropna()
+    iat_mean = inter_arrival_times.mean() if not inter_arrival_times.empty else 0
+    iat_var = inter_arrival_times.var() if not inter_arrival_times.empty else 0
+    iat_max = inter_arrival_times.max() if not inter_arrival_times.empty else 0
+    iat_min = inter_arrival_times.min() if not inter_arrival_times.empty else 0
+
+    return pd.Series({
+        # Time-based
+        'Packet_Arrival_Rate': packet_count,
+        'Byte_Count': byte_count,
+        'Peak_Avg_Ratio': pa_ratio,
+        'Length_Variance': var_len,
+        'Length_Min': min_len,
+        'Length_Max': max_len,
+        'Length_Avg': avg_len,
+        'Length_Std': std_len,
+        'Small_Pkts': small_pkts,
+        'Large_Pkts': large_pkts,
+
+        # Flow-based
+        'Unique_Sources': unique_src,
+        'Unique_Destinations': unique_dst,
+        'Unique_Flows': unique_flows,
+        'Unique_Flows_Proto': unique_flows_proto,
+        'Avg_Flow_Duration': avg_flow_dur,
+        'Max_Flow_Duration': max_flow_dur,
+        'Min_Flow_Duration': min_flow_dur,
+        'Avg_Pkts_Per_Flow': avg_pkts_per_flow,
+        'Avg_Bytes_Per_Flow': avg_bytes_per_flow,
+
+        # Protocol counts
+        'TCP_Count': tcp_count,
+        'UDP_Count': udp_count,
+        'ICMP_Count': icmp_count,
+        'Other_Proto_Count': other_proto_count,
+        'TCP_Percentage': tcp_pct,
+        'UDP_Percentage': udp_pct,
+        'ICMP_Percentage': icmp_pct,
+
+        # TCP flags
+        'SYN_Count': syn_count,
+        'ACK_Count': ack_count,
+        'FIN_Count': fin_count,
+        'RST_Count': rst_count,
+        'PSH_Count': psh_count,
+        'URG_Count': urg_count,
+
+        # Burstiness
+        'IAT_Mean': iat_mean,
+        'IAT_Var': iat_var,
+        'IAT_Max': iat_max,
+        'IAT_Min': iat_min
+    })
+
+# Group by TimeWindow
+features_df = df.groupby('TimeWindow').apply(compute_features).reset_index(drop=True)
+
+# Keep majority label for each window
+if 'Label' in df.columns:
+    labels = df.groupby('TimeWindow')['Label'].agg(lambda x: x.mode()[0] if not x.mode().empty else 'Unknown')
+    features_df['Label'] = labels.values
+
+# Save features
+features_df.to_csv("ldos_30plus_features.csv", index=False)
+print(f"✅ Extracted {features_df.shape[1]-1} features + Label column")
+print(features_df.head())
+
+
+✅ step 16
+
+Run: python3 extract_30plus_ldos_features.py
+
+
+Output:
+
+    Creates ldos_30plus_features.csv
+
+    Contains 36+ features + Label for training.
+    --------------------------------------------------------------------
+    or
+    
+    import pandas as pd
+import numpy as np
+import re
+from scipy.stats import skew, kurtosis
+
+# ========================
+# Load dataset
+# ========================
+file_path = "final_dataset.csv"  # Change to your file
+df = pd.read_csv(file_path)
+df.columns = df.columns.str.strip()
+
+required_cols = ["Time", "Source", "Destination", "Protocol", "Length", "Info", "Label"]
+for col in required_cols:
+    if col not in df.columns:
+        raise ValueError(f"Missing column: {col}")
+
+# Convert and sort by time
+df["Time"] = pd.to_numeric(df["Time"], errors="coerce")
+df = df.dropna(subset=["Time"]).sort_values("Time").reset_index(drop=True)
+
+# Inter-arrival time
+df["IAT"] = df["Time"].diff().fillna(0)
+
+# Define Flow ID
+df["Flow_ID"] = df["Source"].astype(str) + "-" + df["Destination"].astype(str) + "-" + df["Protocol"].astype(str)
+
+# Helper functions
+def count_flag(info_series, flag):
+    return info_series.str.contains(flag, flags=re.IGNORECASE, na=False).sum()
+
+def safe_div(a, b):
+    return a / b if b != 0 else 0
+
+def burstiness(iats):
+    if len(iats) < 2:
+        return 0
+    mean_iat = np.mean(iats)
+    std_iat = np.std(iats)
+    return std_iat / mean_iat if mean_iat != 0 else 0
+
+# ========================
+# Feature Extraction Loop
+# ========================
+features = []
+for flow_id, group in df.groupby("Flow_ID"):
+    pkt_sizes = group["Length"].values
+    iats = group["IAT"].values
+    pkt_count = len(pkt_sizes)
+    total_bytes = pkt_sizes.sum()
+    flow_duration = group["Time"].max() - group["Time"].min()
+    pkt_rate = safe_div(pkt_count, flow_duration)
+    bytes_per_sec = safe_div(total_bytes, flow_duration)
+    
+    # Packet size stats
+    avg_pkt_size = pkt_sizes.mean()
+    std_pkt_size = pkt_sizes.std()
+    min_pkt_size = pkt_sizes.min()
+    max_pkt_size = pkt_sizes.max()
+    median_pkt_size = np.median(pkt_sizes)
+    var_pkt_size = np.var(pkt_sizes)
+    skew_pkt_size = skew(pkt_sizes)
+    kurt_pkt_size = kurtosis(pkt_sizes)
+    
+    # IAT stats
+    iat_mean = iats.mean()
+    iat_std = iats.std()
+    min_iat = iats.min()
+    max_iat = iats.max()
+    median_iat = np.median(iats)
+    var_iat = np.var(iats)
+    skew_iat = skew(iats)
+    kurt_iat = kurtosis(iats)
+    
+    # TCP flags
+    syn_count = count_flag(group["Info"], "SYN")
+    ack_count = count_flag(group["Info"], "ACK")
+    rst_count = count_flag(group["Info"], "RST")
+    fin_count = count_flag(group["Info"], "FIN")
+    zero_win_count = count_flag(group["Info"], "ZeroWindow")
+    win_update_count = count_flag(group["Info"], "Window Update")
+    retrans_count = count_flag(group["Info"], "Retransmission")
+    
+    # Ratios
+    syn_ack_ratio = safe_div(syn_count, ack_count)
+    rst_rate = safe_div(rst_count, pkt_count)
+    fin_rate = safe_div(fin_count, pkt_count)
+    retrans_rate = safe_div(retrans_count, pkt_count)
+    
+    # Burstiness
+    burst_index = burstiness(iats)
+    burst_pkt_ratio = safe_div(sum(iats < 0.1), pkt_count)  # % of packets in short bursts
+    
+    proto = group["Protocol"].mode()[0] if not group["Protocol"].mode().empty else "Unknown"
+    label = group["Label"].mode()[0] if not group["Label"].mode().empty else "Unknown"
+    
+    features.append([
+        flow_id, pkt_count, total_bytes, flow_duration, pkt_rate, bytes_per_sec,
+        avg_pkt_size, std_pkt_size, min_pkt_size, max_pkt_size, median_pkt_size,
+        var_pkt_size, skew_pkt_size, kurt_pkt_size,
+        iat_mean, iat_std, min_iat, max_iat, median_iat,
+        var_iat, skew_iat, kurt_iat,
+        syn_count, ack_count, rst_count, fin_count, zero_win_count, win_update_count,
+        retrans_count, syn_ack_ratio, rst_rate, fin_rate, retrans_rate,
+        burst_index, burst_pkt_ratio, proto, label
+    ])
+
+# ========================
+# Save features
+# ========================
+columns = [
+    "Flow_ID", "pkt_count", "total_bytes", "flow_duration", "pkt_rate", "bytes_per_sec",
+    "avg_pkt_size", "std_pkt_size", "min_pkt_size", "max_pkt_size", "median_pkt_size",
+    "var_pkt_size", "skew_pkt_size", "kurt_pkt_size",
+    "iat_mean", "iat_std", "min_iat", "max_iat", "median_iat",
+    "var_iat", "skew_iat", "kurt_iat",
+    "syn_count", "ack_count", "rst_count", "fin_count", "zero_win_count", "win_update_count",
+    "retrans_count", "syn_ack_ratio", "rst_rate", "fin_rate", "retrans_rate",
+    "burstiness_index", "burst_pkt_ratio", "protocol", "label"
+]
+
+features_df = pd.DataFrame(features, columns=columns)
+features_df = features_df.fillna(0)
+features_df.to_csv("processed_features_30plus.csv", index=False)
+
+print("✅ 30+ features extracted and saved as processed_features_30plus.csv")
+print("Total features:", len(columns)-2, "plus Flow_ID and label.")
+
+--------------------------------------------------------------------
+here’s the Random Forest training & testing script using the ldos_30plus_features.csv we just generated.
+
+This will:
+
+    Load the extracted features
+
+    Encode labels (Normal, Attack)
+
+    Split into training/testing sets
+
+    Train a Random Forest
+
+    Print accuracy, classification report, and confusion matrix
+    
+    
+    ✅ step 17
+    
+    Script: train_ldos_model.py
+    
+    import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.preprocessing import LabelEncoder
+
+# Load feature dataset
+df = pd.read_csv("ldos_30plus_features.csv")
+
+# Separate features and label
+X = df.drop(columns=['Label'])
+y = df['Label']
+
+# Encode labels
+le = LabelEncoder()
+y = le.fit_transform(y)  # 0 = Attack, 1 = Normal (or vice versa depending on your dataset)
+
+# Train-test split
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.3, random_state=42, stratify=y
+)
+
+# Random Forest model
+rf = RandomForestClassifier(
+    n_estimators=200,
+    max_depth=None,
+    min_samples_split=2,
+    random_state=42,
+    n_jobs=-1
+)
+rf.fit(X_train, y_train)
+
+# Predictions
+y_pred = rf.predict(X_test)
+
+# Evaluation
+print("\n✅ Random Forest Model Results")
+print(f"Accuracy: {accuracy_score(y_test, y_pred):.4f}")
+print("\nClassification Report:")
+print(classification_report(y_test, y_pred, target_names=le.classes_))
+print("\nConfusion Matrix:")
+print(confusion_matrix(y_test, y_pred))
+
+# Save model (optional)
+import joblib
+joblib.dump(rf, "ldos_rf_model.pkl")
+print("\n💾 Model saved as ldos_rf_model.pkl")
+--------------------------------------------------------
+Run it
+python3 train_ldos_model.py
+
+Example Output:
+
+✅ Random Forest Model Results
+Accuracy: 0.9875
+
+Classification Report:
+              precision    recall  f1-score   support
+     Attack       0.98      0.99      0.99       300
+     Normal       0.99      0.98      0.99       310
+
+Confusion Matrix:
+[[296   4]
+ [  6 304]]
+
+💾 Model saved as ldos_rf_model.pkl
+
+------------------------------------------------------------------
+gerating traffics--
+https://chatgpt.com/share/6893163e-293c-8001-8a8d-ed5ebe9c3946
+--------------------------------------------------------------------
+guide me to develop a model for  LDoS Detection in SDN using RYU controller and mininet, i generated Normal Traffic using iperf and attack Traffic using scapy and captured datasets using wireshark
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+
