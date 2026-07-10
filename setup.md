@@ -69,23 +69,27 @@ sudo make install
 
 ---
 
-## Custom Topology Creation
-Create a file `custom_topology.py` (or `Abilene.py`) in your project or topology folder to define your SDN network. Example:
-```python
-from mininet.topo import Topo
+## 6. P4 and BMv2 Setup (Required for Mitigation)
+The mitigation in this project uses the P4 programming language and the BMv2 software switch. To install the P4 compiler (`p4c`) and BMv2 (`simple_switch_grpc`), we provide a deployment script:
 
-class CustomTopo(Topo):
-    def build(self):
-        h1 = self.addHost('h1') # Normal Sender
-        h2 = self.addHost('h2') # Victim
-        h3 = self.addHost('h3') # Attacker
-        s1 = self.addSwitch('s1')
+```bash
+sudo ./p4/full_deploy.sh --install
+sudo ./p4/full_deploy.sh --install-p4-toolchain
+```
+This script handles the installation of the `p4-utils` toolchain and configures the environment to support P4Runtime.
 
-        self.addLink(h1, s1)
-        self.addLink(h2, s1)
-        self.addLink(h3, s1)
+---
 
-topos = {'customtopo': (lambda: CustomTopo())}
+## Topologies
+The `topology/` folder contains several predefined topologies:
+*   `hybrid_topology.py` (3 nodes + P4 switch)
+*   `nsfnet_hybrid_topology.py` (13 nodes NSFNet + P4 switch)
+*   `Litnet.py`
+*   `nsfnet.py`
+
+You can run these scripts directly to launch Mininet. For example:
+```bash
+sudo python3 topology/hybrid_topology.py
 ```
 
 *You can now proceed to the execution steps in `README.md`.*

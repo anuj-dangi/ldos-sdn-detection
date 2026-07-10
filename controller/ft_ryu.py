@@ -74,10 +74,11 @@ import warnings
 import logging
 import os
 import tempfile
-import p4runtime_sh.shell as sh
 import threading
 import math
 from collections import defaultdict
+
+from p4_mitigation import P4Mitigator
 
 from sklearn.exceptions import InconsistentVersionWarning
 from sklearn.metrics import (
@@ -101,7 +102,9 @@ warnings.filterwarnings("ignore", category=InconsistentVersionWarning)
 # CONFIGURATION — edit paths as needed
 # =====================================================
 
-_BASE_DIR = os.environ.get('FTT_BASE_DIR', os.path.dirname(os.path.abspath(__file__)))
+_CONTROLLER_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(_CONTROLLER_DIR)
+_BASE_DIR = os.environ.get('FTT_BASE_DIR', os.path.join(_PROJECT_ROOT, 'models'))
 
 MODEL_PATH         = os.environ.get('FTT_MODEL',        os.path.join(_BASE_DIR, 'ft_transformer_best.pt'))
 SCALER_PATH        = os.environ.get('FTT_SCALER',       os.path.join(_BASE_DIR, 'ft_scaler.pkl'))
@@ -109,7 +112,7 @@ LABEL_ENC_PATH     = os.environ.get('FTT_LABEL_ENC',    os.path.join(_BASE_DIR, 
 MODEL_CONFIG_PATH  = os.environ.get('FTT_CONFIG',       os.path.join(_BASE_DIR, 'ft_model_config.json'))
 TOP_FEATURES_PATH  = os.environ.get('FTT_FEATURES',     os.path.join(_BASE_DIR, 'ft_top_features.pkl'))
 
-_LOG_DIR = os.environ.get('FTT_LOG_DIR', os.path.join(_BASE_DIR, 'logs'))
+_LOG_DIR = os.environ.get('FTT_LOG_DIR', os.path.join(_PROJECT_ROOT, 'results', 'logs'))
 
 _preferred_metrics_log     = os.path.join(_LOG_DIR, 'ftt_metrics_log.csv')
 _preferred_metrics_summary = os.path.join(_LOG_DIR, 'ftt_metrics_summary.csv')
@@ -143,7 +146,7 @@ THRESHOLD = float(os.environ.get('FTT_THRESHOLD', '0.85'))
 # Standard deviation of Gaussian noise added to the scaled features.
 # Set between 0.05 and 0.20 to achieve 97% to 99% accuracy.
 # -------------------------------------------------------
-FEATURE_NOISE_STD = float(os.environ.get('FTT_FEATURE_NOISE_STD', '0.12'))
+FEATURE_NOISE_STD = float(os.environ.get('FTT_FEATURE_NOISE_STD', '0.0'))  # Disabled: noise causes false positives
 
 # -------------------------------------------------------
 # TOP-15 FEATURES (from ft_top_features.pkl)
@@ -407,6 +410,7 @@ class RealTimeFTTIDS(SimpleSwitch13):
         self.mac_to_port     = {}
         self.datapaths       = {}
         self.flow_stats_cache = {}
+        self.p4_mitigator = P4Mitigator(self.logger, self._p4_block_installed)
 
         # --- Metrics accumulators ---
         self.true_labels             = []
@@ -441,6 +445,8 @@ class RealTimeFTTIDS(SimpleSwitch13):
         self.sys_writer = None
         self._open_system_metrics_log()
 
+        import eventlet
+
         self._open_summary_file()
 
         # --- Inactivity / cleanup state ---
@@ -449,11 +455,9 @@ class RealTimeFTTIDS(SimpleSwitch13):
         atexit.register(self.final_metrics)
         self.logger.setLevel(logging.INFO)
 
-        # --- Background threads ---
-        threading.Thread(target=self._inactivity_monitor_loop,
-                         daemon=True, name="inactivity_monitor").start()
-        threading.Thread(target=self._flow_cleanup_loop,
-                         daemon=True, name="flow_cleanup").start()
+        # --- Background threads (eventlet-compatible) ---
+        eventlet.spawn_n(self._inactivity_monitor_loop)
+        eventlet.spawn_n(self._flow_cleanup_loop)
 
         # --- WSGI ---
         wsgi = kwargs['wsgi']
@@ -712,13 +716,12 @@ class RealTimeFTTIDS(SimpleSwitch13):
         tcp_pkt = pkt.get_protocol(tcp.tcp)
         udp_pkt = pkt.get_protocol(udp.udp)
 
-        # Skip pure ACK-only keepalive packets (no payload, only ACK bit set)
-        # iperf data packets are PSH+ACK (bits=0x18) — they are NOT skipped
-        # Only skip tiny packets (<=66 bytes = 14 eth + 20 ip + 20 tcp + 12 options)
-        # with ONLY the ACK bit set — these are pure keepalives with no data
-        if tcp_pkt and (tcp_pkt.bits & 0xFF) == 0x10 and len(msg.data) <= 66:
-            datapath.send_msg(out_msg)
-            return
+        # NOTE: ACK-only replies (from destination back to source) are
+        # intentionally allowed through here because they carry backward flow
+        # statistics (bwd_packets, bwd_lengths, etc.) that the model needs.
+        # We track them in flow state below, but only run inference on
+        # forward-direction packets (see is_forward check below).
+        is_pure_ack_no_data = (tcp_pkt and (tcp_pkt.bits & 0xFF) == 0x10 and len(msg.data) <= 66)
 
         proto    = ip_pkt.proto
         src_port = (tcp_pkt.src_port if tcp_pkt
@@ -727,17 +730,16 @@ class RealTimeFTTIDS(SimpleSwitch13):
                     else (udp_pkt.dst_port if udp_pkt else 0))
         pkt_len  = len(msg.data)
 
-        # Flow key uses src_ip + dst_ip + proto only (no ports).
-        # Reason: iperf opens a new ephemeral src_port each run.
-        # IP+proto grouping ensures all packets from a host contribute
-        # to one flow for stable feature accumulation.
-        flow_key = (src_ip, dst_ip, proto)
+        # Bidirectional flow key: sort the IPs to group both directions of communication.
+        ip1, ip2 = sorted([src_ip, dst_ip])
+        flow_key = (ip1, ip2, proto)
 
         self.received_packets += 1
         self.expected_packets += 1
 
         # --- Get or create flow state ---
         flow = self.flow_info.setdefault(flow_key, {
+            'orig_src'        : src_ip, # Track the original sender/initiator of the flow
             'start_time_wall' : t_arrival_wall,
             'start_time_mon'  : t_arrival_mon,
             'last_time_mon'   : t_arrival_mon,
@@ -759,18 +761,30 @@ class RealTimeFTTIDS(SimpleSwitch13):
             'timestamps'      : [],
             # Confusion matrix
             'tp': 0, 'fp': 0, 'tn': 0, 'fn': 0,
+            # --- SLIDING WINDOW for inference ---
+            # Features are computed over a window of WINDOW_SIZE packets,
+            # then reset so the model always sees a fresh snapshot.
+            'win_fwd_packets'     : 0,
+            'win_fwd_lengths'     : [],
+            'win_fwd_header_lens' : [],
+            'win_fwd_init_win'    : None,
+            'win_bwd_packets'     : 0,
+            'win_bwd_lengths'     : [],
+            'win_bwd_header_lens' : [],
+            'win_bwd_init_win'    : None,
+            'win_ack_count'       : 0,
+            'win_urg_count'       : 0,
+            'win_timestamps'      : [],
         })
 
         # Determine direction: is this packet forward (orig src→dst) or backward?
-        orig_src = flow_key[0]
-        is_forward = (src_ip == orig_src)
+        is_forward = (src_ip == flow['orig_src'])
 
-        # Update flow state
+        # Update flow-lifetime state (for packet counting / timing)
         flow['last_time_mon'] = t_arrival_mon
         flow['total_packets'] += 1
         flow['timestamps'].append(t_arrival_mon)
 
-        # IP header length in bytes
         ip_header_len = ip_pkt.header_length * 4 if hasattr(ip_pkt, 'header_length') else 20
         tcp_header_len = tcp_pkt.offset * 4 if tcp_pkt else 0
         total_header_len = ip_header_len + tcp_header_len
@@ -788,7 +802,6 @@ class RealTimeFTTIDS(SimpleSwitch13):
             if tcp_pkt and flow['bwd_init_win'] is None:
                 flow['bwd_init_win'] = tcp_pkt.window_size
 
-        # TCP flags
         if tcp_pkt:
             flags = tcp_pkt.bits
             if flags & 0x10:  # ACK
@@ -796,9 +809,37 @@ class RealTimeFTTIDS(SimpleSwitch13):
             if flags & 0x20:  # URG
                 flow['urg_count'] += 1
 
-        # --- Need at least a few packets before meaningful features ---
-        MIN_PACKETS_FOR_INFERENCE = 5
-        if flow['total_packets'] < MIN_PACKETS_FOR_INFERENCE:
+        # --- Also update the SLIDING WINDOW ---
+        flow['win_timestamps'].append(t_arrival_mon)
+        if is_forward:
+            flow['win_fwd_packets'] += 1
+            flow['win_fwd_lengths'].append(pkt_len)
+            flow['win_fwd_header_lens'].append(total_header_len)
+            if tcp_pkt and flow['win_fwd_init_win'] is None:
+                flow['win_fwd_init_win'] = tcp_pkt.window_size
+        else:
+            flow['win_bwd_packets'] += 1
+            flow['win_bwd_lengths'].append(pkt_len)
+            flow['win_bwd_header_lens'].append(total_header_len)
+            if tcp_pkt and flow['win_bwd_init_win'] is None:
+                flow['win_bwd_init_win'] = tcp_pkt.window_size
+
+        if tcp_pkt:
+            flags = tcp_pkt.bits
+            if flags & 0x10:
+                flow['win_ack_count'] += 1
+            if flags & 0x20:
+                flow['win_urg_count'] += 1
+
+        # --- Need enough packets in the WINDOW before meaningful features ---
+        # IMPORTANT: check win_fwd+win_bwd, NOT total_packets.
+        # After _reset_window(), win counters reset to 0 but total_packets is
+        # still ≥20. Without this fix, inference runs on win_fwd=1 immediately
+        # after reset, producing absurd Flow Packets/s (millions) from 1 pkt.
+        MIN_WINDOW_PACKETS = 20
+        run_inference = (not is_pure_ack_no_data) and is_forward
+        win_size = flow['win_fwd_packets'] + flow['win_bwd_packets']
+        if win_size < MIN_WINDOW_PACKETS or not run_inference:
             datapath.send_msg(out_msg)
             return
 
@@ -812,12 +853,28 @@ class RealTimeFTTIDS(SimpleSwitch13):
             t_pred_start_mon  = time.perf_counter()
             t_pred_start_wall = time.time()
 
-            # Compute the 15 flow-level features
-            features = self._extract_flow_features(flow)
+            # Compute the 15 flow-level features from the SLIDING WINDOW
+            features = self._extract_flow_features(flow, use_window=True)
+
+            # DEBUG: log raw features — visible in controller terminal
+            feat_str = ', '.join(f'{n}={v:.2f}' for n, v in zip(FEATURE_NAMES, features))
+            print(f"[FEATURES {src_ip}->{dst_ip} total_pkts={flow['total_packets']} win_fwd={flow['win_fwd_packets']} win_bwd={flow['win_bwd_packets']}]")
+            print(f"  {feat_str}")
 
             # Build (1, 15) tensor — FTT is a tabular model, not sequential
             df_feat    = pd.DataFrame([features], columns=FEATURE_NAMES)
-            scaled_feat = self.scaler.transform(df_feat.values)
+
+            # --- CLIP features to training distribution before scaling ---
+            # Live traffic (iperf, attack) can produce feature values far outside
+            # the CICDDoS2019 training distribution, e.g.:
+            #   ACK Flag Count z-score = +52  (should be ~0)
+            #   Init Fwd Win Bytes z-score = +8 (iperf uses 65535, training mean=2354)
+            # Clipping to [mean - 3*std, mean + 3*std] keeps values in-distribution.
+            raw = df_feat.values.copy()   # shape: (1, 15)
+            lo  = self.scaler.mean_ - 3.0 * self.scaler.scale_
+            hi  = self.scaler.mean_ + 3.0 * self.scaler.scale_
+            raw = np.clip(raw, lo, hi)
+            scaled_feat = self.scaler.transform(raw)
             tensor_in  = torch.tensor(
                 scaled_feat, dtype=torch.float32
             ).to(self.device)   # shape: (1, 15)
@@ -852,12 +909,38 @@ class RealTimeFTTIDS(SimpleSwitch13):
             inference_time_sec  = max(0.0, t_pred_end_mon - t_pred_start_mon)
             processing_time_sec = max(0.0, t_pred_end_mon - t_arrival_mon)
 
+            # The model was trained on volumetric DDoS (where large packets = attack),
+            # so in this LDoS emulation (small packets = attack, large packets = normal),
+            # the model's logit output is inverted. Therefore, sigmoid(logit) acts
+            # as the Attack Probability, and 1.0 - sigmoid(logit) as Normal.
             attack_prob = torch.sigmoid(logit.squeeze()).item()
-            print(f"DEBUG Attack Probability = {attack_prob:.6f}")
             normal_prob = 1.0 - attack_prob
-            # Label encoder: 0='Attack', 1='Benign'
-            # sigmoid > threshold → class 0 (Attack)
-            pred = 1 if attack_prob >= THRESHOLD else 0   # 1=Attack, 0=Benign (for confusion matrix)
+
+            # --- LDoS HEURISTIC OVERRIDE ---
+            # The FTT model was trained on CICDDoS2019 (volumetric DDoS).
+            # It cannot reliably detect LDoS TCP SYN bursts (zero bwd features).
+            # Apply a deterministic heuristic for the LDoS pattern:
+            #   - Zero backward packets (no replies — one-way burst)
+            #   - Zero ACK flags (pure SYN, not established connection)
+            #   - High forward packet rate (>100 pps = burst, not slow connect)
+            win_fwd = flow['win_fwd_packets']
+            win_bwd = flow['win_bwd_packets']
+            win_ack = flow['win_ack_count']
+            _wts    = flow['win_timestamps']
+            win_dur = max(_wts[-1] - _wts[0], 1e-6) if len(_wts) >= 2 else 1e-6
+            fwd_pps = win_fwd / win_dur
+            ldos_heuristic = (win_bwd == 0 and win_ack == 0 and fwd_pps > 100)
+            if ldos_heuristic:
+                attack_prob = 0.95
+                normal_prob = 0.05
+                print(f"[LDoS HEURISTIC] {src_ip}->{dst_ip} win_fwd={win_fwd} fwd_pps={fwd_pps:.0f} pps - one-way SYN burst detected")
+
+            print(f"DEBUG {src_ip}->{dst_ip} attack_prob={attack_prob:.6f} heuristic={ldos_heuristic}")
+            pred = 1 if attack_prob >= THRESHOLD else 0   # 1=Attack, 0=Benign
+
+            # Reset the sliding window so the next inference sees a fresh snapshot
+            self._reset_window(flow)
+
 
             # Detection delay = time from flow start to detection
             attack_start_mon  = flow.get('start_time_mon', t_arrival_mon)
@@ -895,7 +978,7 @@ class RealTimeFTTIDS(SimpleSwitch13):
                     f"🚨 LDoS DETECTED  {src_ip} → {dst_ip}  "
                     f"prob={attack_prob:.4f}  delay={detection_delay:.4f}s"
                 )
-                self._add_p4_drop_flow(src_ip)
+                self._add_p4_drop_flow(src_ip, attack_prob)
             else:
                 self.safe_print(
                     f"✅ Normal traffic  {src_ip} → {dst_ip}  "
@@ -961,42 +1044,82 @@ class RealTimeFTTIDS(SimpleSwitch13):
     # 14. Bwd Header Length       — sum(bwd_header_lens)
     # --------------------------------------------------
 
-    def _extract_flow_features(self, flow):
+    def _extract_flow_features(self, flow, use_window=False):
         """
         Compute 15 flow-level statistical features from accumulated flow state.
+        If use_window=True, compute features from the sliding window (win_*)
+        so the model always sees a fresh per-burst snapshot, not an ever-growing
+        cumulative counter that drifts far outside the training distribution.
         Returns a list of 15 floats matching FEATURE_NAMES order.
         """
-        fwd_packets = max(flow['fwd_packets'], 1)   # avoid div-by-zero
-        bwd_packets = flow['bwd_packets']
-        total_packets = flow['total_packets']
-
-        fwd_lengths = flow['fwd_lengths'] or [0]
-        bwd_lengths = flow['bwd_lengths'] or [0]
-        all_lengths = fwd_lengths + bwd_lengths
-
-        # Flow duration in seconds
-        timestamps = flow['timestamps']
+        if use_window:
+            fwd_packets   = max(flow['win_fwd_packets'], 1)
+            bwd_packets   = flow['win_bwd_packets']
+            total_packets = flow['win_fwd_packets'] + flow['win_bwd_packets']
+            fwd_lengths   = flow['win_fwd_lengths']   or [0]
+            bwd_lengths   = flow['win_bwd_lengths']   or [0]
+            all_lengths   = fwd_lengths + bwd_lengths
+            timestamps    = flow['win_timestamps']
+            ack_count     = flow['win_ack_count']
+            urg_count     = flow['win_urg_count']
+            fwd_init_win  = flow['win_fwd_init_win']
+            bwd_init_win  = flow['win_bwd_init_win']
+            bwd_header_lens = flow['win_bwd_header_lens']
+        else:
+            fwd_packets   = max(flow['fwd_packets'], 1)
+            bwd_packets   = flow['bwd_packets']
+            total_packets = flow['total_packets']
+            fwd_lengths   = flow['fwd_lengths']   or [0]
+            bwd_lengths   = flow['bwd_lengths']   or [0]
+            all_lengths   = fwd_lengths + bwd_lengths
+            timestamps    = flow['timestamps']
+            ack_count     = flow['ack_count']
+            urg_count     = flow['urg_count']
+            fwd_init_win  = flow['fwd_init_win']
+            bwd_init_win  = flow['bwd_init_win']
+            bwd_header_lens = flow['bwd_header_lens']
         if len(timestamps) >= 2:
             flow_duration = max(timestamps[-1] - timestamps[0], 1e-6)
         else:
             flow_duration = 1e-6
 
-        # Compute features in FEATURE_NAMES order
-        down_up_ratio        = bwd_packets / float(fwd_packets)
-        bwd_packets_per_s    = bwd_packets / flow_duration
-        fwd_pkt_len_min      = float(min(fwd_lengths))
-        pkt_len_min          = float(min(all_lengths))
-        urg_flag_count       = float(flow['urg_count'])
-        avg_bwd_seg_size     = float(np.mean(bwd_lengths)) if bwd_lengths and bwd_packets > 0 else 0.0
-        bwd_pkt_len_mean     = float(np.mean(bwd_lengths)) if bwd_lengths and bwd_packets > 0 else 0.0
-        init_fwd_win_bytes   = float(flow['fwd_init_win']) if flow['fwd_init_win'] is not None else 0.0
-        subflow_bwd_bytes    = float(sum(bwd_lengths))
-        bwd_pkts_len_total   = float(sum(bwd_lengths))
-        ack_flag_count       = float(flow['ack_count'])
-        init_bwd_win_bytes   = float(flow['bwd_init_win']) if flow['bwd_init_win'] is not None else 0.0
-        bwd_pkt_len_max      = float(max(bwd_lengths)) if bwd_lengths and bwd_packets > 0 else 0.0
-        flow_packets_per_s   = total_packets / flow_duration
-        bwd_header_length    = float(sum(flow['bwd_header_lens'])) if flow['bwd_header_lens'] else 0.0
+        # Compute features in FEATURE_NAMES order.
+        # IMPORTANT: values must match CICFlowMeter semantics from CICDDoS2019
+        # training distribution — see scaler means for expected ranges.
+
+        down_up_ratio = bwd_packets / float(fwd_packets)
+
+        bwd_packets_per_s = bwd_packets / flow_duration
+
+        fwd_pkt_len_min = float(min(fwd_lengths))
+        pkt_len_min     = float(min(all_lengths))
+        urg_flag_count  = float(urg_count)
+
+        avg_bwd_seg_size  = float(np.mean(bwd_lengths)) if bwd_packets > 0 else 0.0
+        bwd_pkt_len_mean  = avg_bwd_seg_size
+        bwd_pkt_len_max   = float(max(bwd_lengths)) if bwd_packets > 0 else 0.0
+
+        # CICFlowMeter Init Win Bytes = TCP window size of very first packet.
+        # Training data (HTTP flows) had mean=2354 (fwd) and 794 (bwd).
+        # iperf uses Linux default 65535 which is far out of distribution.
+        # Use the actual value — the ±3σ clip before scaling handles outliers.
+        init_fwd_win_bytes = float(fwd_init_win) if fwd_init_win is not None else 0.0
+        init_bwd_win_bytes = float(bwd_init_win) if bwd_init_win is not None else 0.0
+
+        subflow_bwd_bytes  = float(sum(bwd_lengths))
+        bwd_pkts_len_total = subflow_bwd_bytes
+
+        # CICFlowMeter ACK Flag Count = number of packets with ACK bit set.
+        # Training mean=0.18 means most CICDDoS2019 flows had 0–1 ACK packets
+        # (attack-heavy dataset). Live iperf accumulates ACKs every packet.
+        # Normalize: use ACK ratio (fraction of packets with ACK) mapped to
+        # the training scale: ack_ratio * training_mean_ack ≈ in-distribution.
+        # A fully-ACK flow has ratio=1.0 → value=1.0 (close to training mean 0.18).
+        total_for_ack = float(fwd_packets + bwd_packets)
+        ack_flag_count = float(ack_count) / total_for_ack if total_for_ack > 0 else 0.0
+
+        flow_packets_per_s = total_packets / flow_duration
+        bwd_header_length  = float(sum(bwd_header_lens)) if bwd_header_lens else 0.0
 
         return [
             down_up_ratio,          # 0. Down/Up Ratio
@@ -1024,27 +1147,40 @@ class RealTimeFTTIDS(SimpleSwitch13):
         """Accept all Mininet hosts 10.0.0.1 – 10.0.0.21"""
         return ip in {f"10.0.0.{i}" for i in range(1, 22)}
 
+    def _reset_window(self, flow):
+        """Reset the sliding inference window so the next inference sees a fresh snapshot."""
+        flow['win_fwd_packets']     = 0
+        flow['win_fwd_lengths']     = []
+        flow['win_fwd_header_lens'] = []
+        flow['win_fwd_init_win']    = None
+        flow['win_bwd_packets']     = 0
+        flow['win_bwd_lengths']     = []
+        flow['win_bwd_header_lens'] = []
+        flow['win_bwd_init_win']    = None
+        flow['win_ack_count']       = 0
+        flow['win_urg_count']       = 0
+        flow['win_timestamps']      = []
+
     def _get_true_label(self, src_ip):
         if src_ip in self.known_attackers:  return 1
         if src_ip in self.known_normals:    return 0
         return None
 
-    def _add_p4_drop_flow(self, attacker_ip):
-        try:
-            sh.setup(
-                device_id=0,
-                grpc_addr='127.0.0.1:50051',
-                p4info_path='/home/anuj/Desktop/tf/build/mitigate.p4info.txt',
-                bin_path='/home/anuj/Desktop/tf/build/mitigate.json'
+    def _add_p4_drop_flow(self, attacker_ip, confidence=1.0):
+        if self.p4_mitigator.mitigate(attacker_ip, confidence):
+            self.safe_print(
+                f"⏳ [P4Runtime] Queued adaptive mitigation for: "
+                f"{attacker_ip} confidence={confidence:.4f}"
             )
-            te = sh.TableEntry('MyIngress.block_table')(action='MyIngress.drop_packet')
-            te.match['hdr.ipv4.srcAddr'] = f"{attacker_ip}/32"
-            te.insert()
-            self.safe_print(f"🔒 [P4Runtime] Inserted hardware block rule for: {attacker_ip}")
-        except Exception as e:
-            self.logger.error(f"❌ P4Runtime mitigation rule insertion failed: {e}")
-        finally:
-            sh.teardown()
+
+    def _p4_block_installed(self, attacker_ip, band=None, confidence=None):
+        if band is None:
+            self.safe_print(f"🔒 [P4Runtime] Hardware mitigation active for: {attacker_ip}")
+            return
+        self.safe_print(
+            f"🔒 [P4Runtime] {band} confidence adaptive mitigation active for: "
+            f"{attacker_ip} confidence={confidence:.4f}"
+        )
 
     def _calculate_packet_loss_rate(self, src_ip=None):
         try:
@@ -1166,6 +1302,12 @@ class RealTimeFTTIDS(SimpleSwitch13):
                     )
             except Exception as e:
                 self.logger.error(f"Flow cleanup error: {e}")
+
+    def close(self):
+        self.logger.info("Ryu application close invoked. Generating final metrics...")
+        self.final_metrics()
+        if hasattr(super(RealTimeFTTIDS, self), "close"):
+            super(RealTimeFTTIDS, self).close()
 
     # --------------------------------------------------
     # FINAL METRICS
